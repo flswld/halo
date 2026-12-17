@@ -1151,29 +1151,46 @@ func DialKCP(raddr string) (*UDPSession, error) {
 	}
 	// Halo 扩展先通过 Enet SYN 获取服务端分配的组合会话参数
 	data := BuildEnet(ConnEnetSyn, EnetClientConnectKey, 0, 0)
-	_, err = conn.Write(data)
-	if err != nil {
-		return nil, err
-	}
 	buf := make([]byte, mtuLimit)
-	err = conn.SetReadDeadline(time.Now().Add(time.Second * 10))
+	// 等待 EST 超时后在原连接上重发 SYN 所有重试共用 10 秒总期限
+	deadline := time.Now().Add(10 * time.Second)
+	retry := 100 * time.Millisecond
+	var n int
+	var addr net.Addr
+	for {
+		next := time.Now().Add(retry)
+		if next.After(deadline) {
+			next = deadline
+		}
+		if err = conn.SetDeadline(next); err != nil {
+			break
+		}
+		if _, err = conn.Write(data); err != nil {
+			break
+		}
+		n, addr, err = conn.ReadFrom(buf)
+		if e, ok := err.(net.Error); !ok || !e.Timeout() || !time.Now().Before(deadline) {
+			break
+		}
+		retry = min(2*retry, time.Second)
+	}
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
-	n, addr, err := conn.ReadFrom(buf)
+	err = conn.SetDeadline(time.Time{})
 	if err != nil {
-		return nil, err
-	}
-	err = conn.SetReadDeadline(time.Time{})
-	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 	if addr.String() != udpaddr.String() {
+		_ = conn.Close()
 		return nil, errors.New("recv packet remote addr not match")
 	}
 	udpPayload := buf[:n]
 	connType, enetType, sessionId, conv, _, err := ParseEnet(udpPayload)
 	if err != nil || connType != ConnEnetEst || enetType != EnetClientConnectKey {
+		_ = conn.Close()
 		return nil, errors.New("recv packet format error")
 	}
 

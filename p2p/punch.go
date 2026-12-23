@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"syscall"
@@ -95,10 +96,10 @@ func punch(ctx context.Context, conn net.PacketConn, conv uint64, remote *net.UD
 		return nil, fmt.Errorf("p2p: invalid remote endpoint: %w", err)
 	}
 	defer func() {
-		resetErr := conn.SetReadDeadline(time.Time{})
+		resetErr := conn.SetDeadline(time.Time{})
 		if err == nil && resetErr != nil {
 			endpoint = nil
-			err = fmt.Errorf("p2p: reset punch read deadline: %w", resetErr)
+			err = fmt.Errorf("p2p: reset punch deadline: %w", resetErr)
 		}
 	}()
 
@@ -121,6 +122,9 @@ func punch(ctx context.Context, conn net.PacketConn, conv uint64, remote *net.UD
 	buffer := make([]byte, 64)
 	nextBurst := time.Now()
 	hardDeadline := nextBurst.Add(config.timeout)
+	write := func(kind punchPacketType, id uint32, addr *net.UDPAddr) error {
+		return writePacket(ctx, conn, buildPunchPacket(kind, conv, id), addr, hardDeadline)
+	}
 	burst := 0
 
 	var selectedTransactionID uint32
@@ -147,7 +151,7 @@ func punch(ctx context.Context, conn net.PacketConn, conv uint64, remote *net.UD
 				transactionID := nextTransactionID
 				nextTransactionID++
 				outboundTransactions[transactionID] = struct{}{}
-				if _, writeErr := conn.WriteTo(buildPunchPacket(punchCheck, conv, transactionID), candidate); writeErr != nil {
+				if writeErr := write(punchCheck, transactionID, candidate); writeErr != nil {
 					return nil, fmt.Errorf("p2p: write CHECK: %w", writeErr)
 				}
 			}
@@ -157,7 +161,7 @@ func punch(ctx context.Context, conn net.PacketConn, conv uint64, remote *net.UD
 		}
 
 		if selectedRemote != nil && !localConfirmed && !now.Before(nextConfirm) {
-			if _, writeErr := conn.WriteTo(buildPunchPacket(punchConfirm, conv, selectedTransactionID), selectedRemote); writeErr != nil {
+			if writeErr := write(punchConfirm, selectedTransactionID, selectedRemote); writeErr != nil {
 				return nil, fmt.Errorf("p2p: write CONFIRM: %w", writeErr)
 			}
 			nextConfirm = time.Now().Add(config.confirmInterval)
@@ -179,12 +183,15 @@ func punch(ctx context.Context, conn net.PacketConn, conv uint64, remote *net.UD
 
 		n, source, readErr := conn.ReadFrom(buffer)
 		if readErr != nil {
-			if isTimeoutError(readErr) || errors.Is(readErr, syscall.ECONNREFUSED) || errors.Is(readErr, syscall.ECONNRESET) {
+			if isTimeoutError(readErr) || errors.Is(readErr, io.ErrShortBuffer) || errors.Is(readErr, syscall.ECONNREFUSED) || errors.Is(readErr, syscall.ECONNRESET) {
 				continue
 			}
 			return nil, fmt.Errorf("p2p: read punch packet: %w", readErr)
 		}
-		sourceUDP := source.(*net.UDPAddr)
+		sourceUDP, ok := source.(*net.UDPAddr)
+		if !ok {
+			return nil, fmt.Errorf("p2p: unexpected punch address %T", source)
+		}
 		if !sourceUDP.IP.Equal(remote.IP) {
 			continue
 		}
@@ -210,7 +217,7 @@ func punch(ctx context.Context, conn net.PacketConn, conv uint64, remote *net.UD
 				}
 				inboundTransactions[control.transactionID] = sourceEndpoint
 			}
-			if _, writeErr := conn.WriteTo(buildPunchPacket(punchCheckAck, conv, control.transactionID), sourceUDP); writeErr != nil {
+			if writeErr := write(punchCheckAck, control.transactionID, sourceUDP); writeErr != nil {
 				return nil, fmt.Errorf("p2p: write CHECK_ACK: %w", writeErr)
 			}
 
@@ -223,7 +230,7 @@ func punch(ctx context.Context, conn net.PacketConn, conv uint64, remote *net.UD
 			}
 			selectedTransactionID = control.transactionID
 			selectedRemote = sourceUDP
-			if _, writeErr := conn.WriteTo(buildPunchPacket(punchConfirm, conv, selectedTransactionID), selectedRemote); writeErr != nil {
+			if writeErr := write(punchConfirm, selectedTransactionID, selectedRemote); writeErr != nil {
 				return nil, fmt.Errorf("p2p: write CONFIRM: %w", writeErr)
 			}
 			nextConfirm = time.Now().Add(config.confirmInterval)
@@ -233,7 +240,7 @@ func punch(ctx context.Context, conn net.PacketConn, conv uint64, remote *net.UD
 			if !exists || transactionSource != sourceEndpoint {
 				continue
 			}
-			if _, writeErr := conn.WriteTo(buildPunchPacket(punchConfirmAck, conv, control.transactionID), sourceUDP); writeErr != nil {
+			if writeErr := write(punchConfirmAck, control.transactionID, sourceUDP); writeErr != nil {
 				return nil, fmt.Errorf("p2p: write CONFIRM_ACK: %w", writeErr)
 			}
 			peerConfirmed = true

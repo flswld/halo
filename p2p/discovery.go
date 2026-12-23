@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"time"
@@ -41,19 +42,14 @@ type discoveryPacket struct {
 }
 
 // ServeDiscovery 在调用方提供的 IPv4 或 IPv6 PacketConn 上运行无状态公网端点发现服务
-func ServeDiscovery(ctx context.Context, conn net.PacketConn) (err error) {
+func ServeDiscovery(ctx context.Context, conn net.PacketConn) error {
 	if ctx == nil {
 		return errNilContext
 	}
 	if conn == nil {
 		return fmt.Errorf("p2p: discovery connection is nil")
 	}
-	defer func() {
-		resetErr := conn.SetReadDeadline(time.Time{})
-		if err == nil && resetErr != nil {
-			err = fmt.Errorf("p2p: reset discovery read deadline: %w", resetErr)
-		}
-	}()
+	defer conn.SetDeadline(time.Time{})
 
 	buffer := make([]byte, 64)
 	for {
@@ -66,7 +62,7 @@ func ServeDiscovery(ctx context.Context, conn net.PacketConn) (err error) {
 
 		n, source, readErr := conn.ReadFrom(buffer)
 		if readErr != nil {
-			if isTimeoutError(readErr) {
+			if isTimeoutError(readErr) || errors.Is(readErr, io.ErrShortBuffer) {
 				continue
 			}
 			return fmt.Errorf("p2p: read discovery request: %w", readErr)
@@ -76,13 +72,16 @@ func ServeDiscovery(ctx context.Context, conn net.PacketConn) (err error) {
 		if parseErr != nil || request.packetType != discoveryRequestType {
 			continue
 		}
-		sourceUDP := source.(*net.UDPAddr)
+		sourceUDP, ok := source.(*net.UDPAddr)
+		if !ok {
+			return fmt.Errorf("p2p: unexpected discovery address %T", source)
+		}
 
 		response := buildDiscoveryResponse(request.transactionID, sourceUDP.IP, uint16(sourceUDP.Port))
 		if response == nil {
 			continue
 		}
-		if _, writeErr := conn.WriteTo(response, source); writeErr != nil {
+		if writeErr := writePacket(ctx, conn, response, source, time.Time{}); writeErr != nil {
 			return fmt.Errorf("p2p: write discovery response: %w", writeErr)
 		}
 	}
@@ -101,10 +100,10 @@ func DiscoverEndpoint(ctx context.Context, conn net.PacketConn, server *net.UDPA
 		return nil, fmt.Errorf("p2p: invalid discovery server: %w", err)
 	}
 	defer func() {
-		resetErr := conn.SetReadDeadline(time.Time{})
+		resetErr := conn.SetDeadline(time.Time{})
 		if err == nil && resetErr != nil {
 			endpoint = nil
-			err = fmt.Errorf("p2p: reset discovery read deadline: %w", resetErr)
+			err = fmt.Errorf("p2p: reset discovery deadline: %w", resetErr)
 		}
 	}()
 
@@ -119,7 +118,7 @@ func DiscoverEndpoint(ctx context.Context, conn net.PacketConn, server *net.UDPA
 		}
 		now := time.Now()
 		if !now.Before(nextSend) {
-			if _, writeErr := conn.WriteTo(request, server); writeErr != nil {
+			if writeErr := writePacket(ctx, conn, request, server, time.Time{}); writeErr != nil {
 				return nil, fmt.Errorf("p2p: write discovery request: %w", writeErr)
 			}
 			nextSend = now.Add(discoveryRetryInterval)
@@ -130,7 +129,7 @@ func DiscoverEndpoint(ctx context.Context, conn net.PacketConn, server *net.UDPA
 		}
 		n, source, readErr := conn.ReadFrom(buffer)
 		if readErr != nil {
-			if isTimeoutError(readErr) {
+			if isTimeoutError(readErr) || errors.Is(readErr, io.ErrShortBuffer) {
 				continue
 			}
 			return nil, fmt.Errorf("p2p: read discovery response: %w", readErr)
@@ -238,7 +237,7 @@ func nextReadDeadline(ctx context.Context, deadlines ...time.Time) time.Time {
 		deadline = contextDeadline
 	}
 	for _, candidate := range deadlines {
-		if candidate.Before(deadline) {
+		if !candidate.IsZero() && candidate.Before(deadline) {
 			deadline = candidate
 		}
 	}
@@ -249,4 +248,22 @@ func nextReadDeadline(ctx context.Context, deadlines ...time.Time) time.Time {
 func isTimeoutError(err error) bool {
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// writePacket 发送阻塞时定期检查取消信号 打洞时还受本轮总期限限制
+func writePacket(ctx context.Context, conn net.PacketConn, data []byte, addr net.Addr, punchDeadline time.Time) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !punchDeadline.IsZero() && !time.Now().Before(punchDeadline) {
+			return ErrPunchTimeout
+		}
+		if err := conn.SetWriteDeadline(nextReadDeadline(ctx, punchDeadline)); err != nil {
+			return err
+		}
+		if _, err := conn.WriteTo(data, addr); err == nil || !isTimeoutError(err) {
+			return err
+		}
+	}
 }

@@ -586,49 +586,77 @@ func KcpServerClient() {
 		panic(err)
 	}
 
+	// 路由器启动前分别注册服务端和客户端的 UDP 回调
+	serverIf := r1.GetNetIf("eth0")
+	serverAddr := kcp.ChanConnAddr{Ip: protocol.IpAddrToU(serverIf.IpAddr), Port: 22222}
+	server, err := kcp.NewChanConn(serverAddr, 1024, 1024)
+	if err != nil {
+		panic(err)
+	}
+	serverIf.RecvUdp(serverAddr.Port, func(session engine.UdpSession, payload []byte) {
+		// 接收缓冲区会复用 入队前复制 队列满时丢包
+		_ = server.Input(kcp.ChanConnMsg{
+			Addr: kcp.ChanConnAddr{Ip: session.RemoteIp, Port: session.RemotePort},
+			Pkt:  bytes.Clone(payload),
+		})
+	})
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		for {
+			msg, err := server.Output()
+			if err != nil {
+				return
+			}
+			serverIf.SendUdp(serverAddr.Port, engine.UdpSession{
+				RemoteIp:   msg.Addr.Ip,
+				RemotePort: msg.Addr.Port,
+			}, msg.Pkt)
+		}
+	}()
+
+	clientIf := r2.GetNetIf("eth0")
+	clientAddr := kcp.ChanConnAddr{Ip: protocol.IpAddrToU(clientIf.IpAddr), Port: 33333}
+	client, err := kcp.NewChanConn(clientAddr, 1024, 1024)
+	if err != nil {
+		panic(err)
+	}
+	clientIf.RecvUdp(clientAddr.Port, func(session engine.UdpSession, payload []byte) {
+		// 接收缓冲区会复用 入队前复制 队列满时丢包
+		_ = client.Input(kcp.ChanConnMsg{
+			Addr: kcp.ChanConnAddr{Ip: session.RemoteIp, Port: session.RemotePort},
+			Pkt:  bytes.Clone(payload),
+		})
+	})
+
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		for {
+			msg, err := client.Output()
+			if err != nil {
+				return
+			}
+			clientIf.SendUdp(clientAddr.Port, engine.UdpSession{
+				RemoteIp:   msg.Addr.Ip,
+				RemotePort: msg.Addr.Port,
+			}, msg.Pkt)
+		}
+	}()
+
 	// 启动路由器
 	r1.RunRouter()
 	r2.RunRouter()
 
 	r2.GetNetIf("eth0").Ping(protocol.Ipv4Addr{192, 168, 100, 100}, 1)
 
-	kcpServer := func(netIf *engine.NetIf) {
-		rxChan := make(chan kcp.ChanConnMsg, 1024)
-		txChan := make(chan kcp.ChanConnMsg, 1024)
-		netIf.RecvUdp(22222, func(session engine.UdpSession, payload []byte) {
-			pkt := make([]byte, len(payload))
-			copy(pkt, payload)
-			rxChan <- kcp.ChanConnMsg{
-				Addr: kcp.ChanConnAddr{
-					Ip:   session.RemoteIp,
-					Port: session.RemotePort,
-				},
-				Pkt: pkt,
-			}
-		})
-		go func() {
-			for {
-				msg, ok := <-txChan
-				if !ok {
-					break
-				}
-				netIf.SendUdp(22222, engine.UdpSession{
-					RemoteIp:   msg.Addr.Ip,
-					RemotePort: msg.Addr.Port,
-				}, msg.Pkt)
-			}
-		}()
-		listener, err := kcp.ListenChanConn(&kcp.ChanConn{
-			RxChan: rxChan,
-			TxChan: txChan,
-			Addr: kcp.ChanConnAddr{
-				Ip:   protocol.IpAddrToU(protocol.Ipv4Addr{192, 168, 100, 100}),
-				Port: 22222,
-			},
-		})
+	kcpServer := func() {
+		listener, err := kcp.ListenChanConn(server)
 		if err != nil {
 			return
 		}
+		defer listener.Close()
 		conn, err := listener.AcceptKCP()
 		if err != nil {
 			return
@@ -654,44 +682,10 @@ func KcpServerClient() {
 		_ = conn.Close()
 	}
 
-	kcpClient := func(netIf *engine.NetIf) {
-		rxChan := make(chan kcp.ChanConnMsg, 1024)
-		txChan := make(chan kcp.ChanConnMsg, 1024)
-		netIf.RecvUdp(33333, func(session engine.UdpSession, payload []byte) {
-			pkt := make([]byte, len(payload))
-			copy(pkt, payload)
-			rxChan <- kcp.ChanConnMsg{
-				Addr: kcp.ChanConnAddr{
-					Ip:   session.RemoteIp,
-					Port: session.RemotePort,
-				},
-				Pkt: pkt,
-			}
-		})
-		go func() {
-			for {
-				msg, ok := <-txChan
-				if !ok {
-					break
-				}
-				netIf.SendUdp(33333, engine.UdpSession{
-					RemoteIp:   msg.Addr.Ip,
-					RemotePort: msg.Addr.Port,
-				}, msg.Pkt)
-			}
-		}()
-		conn, err := kcp.DialChanConn(&kcp.ChanConn{
-			RxChan: rxChan,
-			TxChan: txChan,
-			Addr: kcp.ChanConnAddr{
-				Ip:   protocol.IpAddrToU(protocol.Ipv4Addr{192, 168, 100, 200}),
-				Port: 33333,
-			},
-		}, kcp.ChanConnAddr{
-			Ip:   protocol.IpAddrToU(protocol.Ipv4Addr{192, 168, 100, 100}),
-			Port: 22222,
-		})
+	kcpClient := func() {
+		conn, err := kcp.DialChanConn(client, serverAddr)
 		if err != nil {
+			_ = client.Close()
 			return
 		}
 		conn.SetACKNoDelay(true)
@@ -717,12 +711,16 @@ func KcpServerClient() {
 	}
 
 	// kcp协议栈测试
-	go kcpServer(r1.GetNetIf("eth0"))
+	go kcpServer()
 	time.Sleep(time.Second)
-	go kcpClient(r2.GetNetIf("eth0"))
+	go kcpClient()
 	time.Sleep(time.Minute)
 
-	// 停止路由器
+	// 等待发包协程退出后再停止路由器
+	_ = client.Close()
+	_ = server.Close()
+	<-clientDone
+	<-serverDone
 	r1.StopRouter()
 	r2.StopRouter()
 

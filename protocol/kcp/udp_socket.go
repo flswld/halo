@@ -111,7 +111,8 @@ func (s *UDPSession) defaultSendEnetNotifyToPeer(enet *Enet) {
 func (s *UDPSession) rxChanConn() {
 	conn := s.conn.(*ChanConn)
 	for {
-		if udpPayload, addr, err := conn.ReadPacket(); err == nil {
+		if msg, err := conn.readPacket(s.die); err == nil {
+			udpPayload, addr := msg.Pkt, msg.Addr
 			if s.getRemoteAddr().String() != addr.String() {
 				if !s.remoteAddrChange.Load() {
 					// 关闭变更时管道会话与 UDP 会话使用相同过滤语义
@@ -131,7 +132,7 @@ func (s *UDPSession) rxChanConn() {
 				}
 				if connType == ConnEnetFin {
 					_ = s.CloseReason(enetType)
-					continue
+					return
 				}
 			}
 			s.packetInput(udpPayload)
@@ -146,8 +147,8 @@ func (s *UDPSession) rxChanConn() {
 func (l *Listener) rxChanConn() {
 	conn := l.conn.(*ChanConn)
 	for {
-		if udpPayload, from, err := conn.ReadPacket(); err == nil {
-			l.packetInput(udpPayload, from)
+		if msg, err := conn.readPacket(l.die); err == nil {
+			l.packetInput(msg.Pkt, msg.Addr)
 		} else {
 			l.notifyReadError(err)
 			return
@@ -157,12 +158,11 @@ func (l *Listener) rxChanConn() {
 
 // txChanConn 将 KCP 输出队列逐包写入 Halo 内存管道
 func (s *UDPSession) txChanConn(txqueue []ipv4.Message) {
+	conn := s.conn.(*ChanConn)
 	nbytes := 0
 	npkts := 0
 	for k := range txqueue {
-		var n = 0
-		var err error = nil
-		n, err = s.conn.WriteTo(txqueue[k].Buffers[0], txqueue[k].Addr)
+		n, err := conn.writeTo(txqueue[k].Buffers[0], txqueue[k].Addr, s.die)
 		if err == nil {
 			nbytes += n
 			npkts++
@@ -181,7 +181,7 @@ func (l *Listener) sendEnetNotifyToPeerChanConn(enet *Enet) {
 	if data == nil {
 		return
 	}
-	_, _ = l.conn.WriteTo(data, enet.Addr)
+	_, _ = l.conn.(*ChanConn).writeTo(data, enet.Addr, l.die)
 }
 
 // sendEnetNotifyToPeerChanConn 通过客户端内存管道发送 Enet 控制包
@@ -190,7 +190,7 @@ func (s *UDPSession) sendEnetNotifyToPeerChanConn(enet *Enet) {
 	if data == nil {
 		return
 	}
-	_, _ = s.conn.WriteTo(data, enet.Addr)
+	_, _ = s.conn.(*ChanConn).writeTo(data, enet.Addr, s.die)
 }
 
 // writeToRemote 同时支持已连接 UDPConn 和未连接 PacketConn

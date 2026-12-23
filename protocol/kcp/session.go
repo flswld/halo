@@ -891,16 +891,12 @@ func (l *Listener) packetInput(data []byte, addr net.Addr) {
 			return
 		}
 		switch connType {
-		case ConnEnetSyn:
-			l.enetNotifyChan <- &Enet{Addr: addr, SessionId: sessionId, Conv: conv, ConnType: ConnEnetSyn, EnetType: enetType}
-		case ConnEnetEst:
-			l.enetNotifyChan <- &Enet{Addr: addr, SessionId: sessionId, Conv: conv, ConnType: ConnEnetEst, EnetType: enetType}
-		case ConnEnetFin:
-			l.enetNotifyChan <- &Enet{Addr: addr, SessionId: sessionId, Conv: conv, ConnType: ConnEnetFin, EnetType: enetType}
-		case ConnEnetPing:
-			l.enetNotifyChan <- &Enet{Addr: addr, SessionId: sessionId, Conv: conv, ConnType: ConnEnetPing, EnetType: enetType}
-		default:
-			return
+		case ConnEnetSyn, ConnEnetEst, ConnEnetFin, ConnEnetPing:
+			// 发送受阻导致控制队列积满时 关闭监听器也能退出收包循环
+			select {
+			case l.enetNotifyChan <- &Enet{Addr: addr, SessionId: sessionId, Conv: conv, ConnType: connType, EnetType: enetType}:
+			case <-l.die:
+			}
 		}
 	} else if len(data) >= IKCP_OVERHEAD {
 		// Halo KCP 头直接携带 64 位组合会话标识
@@ -1204,6 +1200,7 @@ func DialKCP(raddr string) (*UDPSession, error) {
 }
 
 // NewP2PConn 在已完成 UDP 打洞的 PacketConn 上进行双向 Enet 握手并建立 KCP 会话
+// 会话独占收包 底层连接仍由调用方负责关闭
 func NewP2PConn(ctx context.Context, convid uint64, raddr net.Addr, conn net.PacketConn) (session *UDPSession, err error) {
 	if ctx == nil {
 		return nil, errors.New("kcp: context is nil")
@@ -1214,12 +1211,21 @@ func NewP2PConn(ctx context.Context, convid uint64, raddr net.Addr, conn net.Pac
 	if raddr == nil {
 		return nil, errors.New("kcp: remote address is nil")
 	}
+	var peer string
+	if _, ok := conn.(*ChanConn); ok {
+		// ReadFrom 返回 UDP 地址 KCP 接管后直接使用管道地址
+		addr, err := chanConnAddr(raddr)
+		if err != nil {
+			return nil, err
+		}
+		raddr = addr
+		peer = addr.UDPAddr().String()
+	} else {
+		peer = raddr.String()
+	}
 	defer func() {
 		if session == nil {
-			resetErr := conn.SetReadDeadline(time.Time{})
-			if err == nil && resetErr != nil {
-				err = fmt.Errorf("kcp: reset p2p handshake read deadline: %w", resetErr)
-			}
+			_ = conn.SetDeadline(time.Time{})
 		}
 	}()
 
@@ -1229,6 +1235,34 @@ func NewP2PConn(ctx context.Context, convid uint64, raddr net.Addr, conn net.Pac
 	est := BuildEnet(ConnEnetEst, EnetClientEditorConnectKey, sessionID, conv)
 	buffer := make([]byte, mtuLimit)
 	hardDeadline := time.Now().Add(p2pHandshakeTimeout)
+	deadline := hardDeadline
+	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
+		deadline = contextDeadline
+	}
+	write := func(data []byte) error {
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			now := time.Now()
+			if !now.Before(hardDeadline) {
+				return ErrP2PHandshakeTimeout
+			}
+			// 发送队列满时按 SYN 重试间隔检查取消信号
+			writeDeadline := now.Add(p2pHandshakeRetryInterval)
+			if deadline.Before(writeDeadline) {
+				writeDeadline = deadline
+			}
+			if err := conn.SetWriteDeadline(writeDeadline); err != nil {
+				return err
+			}
+			_, err := conn.WriteTo(data, raddr)
+			var networkErr net.Error
+			if err == nil || !errors.As(err, &networkErr) || !networkErr.Timeout() {
+				return err
+			}
+		}
+	}
 	nextSyn := time.Now()
 	peerSynReceived := false
 	localEstReceived := false
@@ -1243,19 +1277,15 @@ func NewP2PConn(ctx context.Context, convid uint64, raddr net.Addr, conn net.Pac
 		}
 
 		if !now.Before(nextSyn) {
-			_, writeErr := conn.WriteTo(syn, raddr)
-			if writeErr != nil {
+			if writeErr := write(syn); writeErr != nil {
 				return nil, fmt.Errorf("kcp: write p2p SYN: %w", writeErr)
 			}
 			nextSyn = time.Now().Add(p2pHandshakeRetryInterval)
 		}
 
-		readDeadline := hardDeadline
+		readDeadline := deadline
 		if nextSyn.Before(readDeadline) {
 			readDeadline = nextSyn
-		}
-		if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(readDeadline) {
-			readDeadline = contextDeadline
 		}
 		if setErr := conn.SetReadDeadline(readDeadline); setErr != nil {
 			return nil, fmt.Errorf("kcp: set p2p handshake read deadline: %w", setErr)
@@ -1264,12 +1294,12 @@ func NewP2PConn(ctx context.Context, convid uint64, raddr net.Addr, conn net.Pac
 		n, source, readErr := conn.ReadFrom(buffer)
 		if readErr != nil {
 			var networkErr net.Error
-			if errors.As(readErr, &networkErr) && networkErr.Timeout() {
+			if errors.Is(readErr, io.ErrShortBuffer) || (errors.As(readErr, &networkErr) && networkErr.Timeout()) {
 				continue
 			}
 			return nil, fmt.Errorf("kcp: read p2p handshake: %w", readErr)
 		}
-		if raddr.String() != source.String() || n != 20 {
+		if n != 20 || peer != source.String() {
 			continue
 		}
 		connType, enetType, packetSessionID, packetConv, _, parseErr := ParseEnet(buffer[:n])
@@ -1280,8 +1310,7 @@ func NewP2PConn(ctx context.Context, convid uint64, raddr net.Addr, conn net.Pac
 		switch connType {
 		case ConnEnetSyn:
 			peerSynReceived = true
-			_, writeErr := conn.WriteTo(est, source)
-			if writeErr != nil {
+			if writeErr := write(est); writeErr != nil {
 				return nil, fmt.Errorf("kcp: write p2p EST: %w", writeErr)
 			}
 		case ConnEnetEst:
@@ -1290,12 +1319,11 @@ func NewP2PConn(ctx context.Context, convid uint64, raddr net.Addr, conn net.Pac
 
 		if peerSynReceived && localEstReceived {
 			// 创建会话前再回应一次对端 SYN 降低首个 EST 丢包造成的单边成功概率
-			_, writeErr := conn.WriteTo(est, raddr)
-			if writeErr != nil {
+			if writeErr := write(est); writeErr != nil {
 				return nil, fmt.Errorf("kcp: write final p2p EST: %w", writeErr)
 			}
-			if resetErr := conn.SetReadDeadline(time.Time{}); resetErr != nil {
-				return nil, fmt.Errorf("kcp: reset p2p handshake read deadline: %w", resetErr)
+			if resetErr := conn.SetDeadline(time.Time{}); resetErr != nil {
+				return nil, fmt.Errorf("kcp: reset p2p handshake deadline: %w", resetErr)
 			}
 			return newUDPSession(convid, nil, conn, false, raddr), nil
 		}
@@ -1321,188 +1349,4 @@ func NewConn(raddr string, conn net.PacketConn) (*UDPSession, error) {
 		return nil, err
 	}
 	return NewConn2(udpaddr, conn)
-}
-
-var errChanConnAlreadyClose = errors.New("chan conn already close")
-
-// ChanConnAddr 表示 Halo 内存管道的 IPv4 或 IPv6 端点
-type ChanConnAddr struct {
-	Ip     uint32   // IPv4 地址
-	Port   uint16   // 端口
-	Ipv6   [16]byte // 按网络字节序保存的 IPv6 地址
-	IsIpv6 bool     // 为 true 时使用 Ipv6 否则使用 Ip
-}
-
-// Network 返回内存管道网络类型
-func (a ChanConnAddr) Network() string {
-	return "chan"
-}
-
-// String 返回带端口的内存管道地址 IPv6 地址用方括号包围
-func (a ChanConnAddr) String() string {
-	var host string
-	if a.IsIpv6 {
-		ip := net.IP(a.Ipv6[:])
-		host = ip.String()
-		if ip.To4() != nil {
-			// 保留 IPv4 映射地址的 IPv6 前缀 避免握手表与 IPv4 端点混用
-			host = "::ffff:" + host
-		}
-	} else {
-		ip := make(net.IP, net.IPv4len)
-		binary.BigEndian.PutUint32(ip, a.Ip)
-		host = ip.String()
-	}
-	return net.JoinHostPort(host, strconv.Itoa(int(a.Port)))
-}
-
-// ChanConnMsg 表示 Halo 内存管道中的单个数据报
-type ChanConnMsg struct {
-	Addr ChanConnAddr // 对端地址
-	Pkt  []byte       // 独立持有的数据报 入队后发送方不得修改或复用
-}
-
-// ChanConn 使用通道实现 net PacketConn 语义
-type ChanConn struct {
-	RxChan  chan ChanConnMsg // 接收数据报通道
-	TxChan  chan ChanConnMsg // 发送数据报通道
-	Addr    ChanConnAddr     // 本地端点地址
-	isClose atomic.Uint32    // 原子关闭标记
-}
-
-// ReadPacket 读取完整数据报并将 Pkt 所有权移交给调用方
-// 入队方必须保证消息入队后不再修改或复用 Pkt
-func (c *ChanConn) ReadPacket() ([]byte, net.Addr, error) {
-	if c.isClose.Load() == 1 {
-		return nil, nil, errChanConnAlreadyClose
-	}
-	msg, ok := <-c.RxChan
-	if !ok {
-		return nil, nil, errChanConnAlreadyClose
-	}
-	return msg.Pkt, msg.Addr, nil
-}
-
-// ReadFrom 从接收通道消费一个数据报并复制到 p
-// 缓冲区不足时返回已复制长度和 io.ErrShortBuffer 未复制部分不会保留
-func (c *ChanConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	pkt, addr, err := c.ReadPacket()
-	if err != nil {
-		return 0, addr, err
-	}
-	n = copy(p, pkt)
-	if n < len(pkt) {
-		return n, addr, io.ErrShortBuffer
-	}
-	return n, addr, nil
-}
-
-// WriteTo 复制数据报后移交给发送通道
-func (c *ChanConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	if c.isClose.Load() == 1 {
-		return 0, errChanConnAlreadyClose
-	}
-	pkt := make([]byte, len(p))
-	copy(pkt, p)
-	c.TxChan <- ChanConnMsg{
-		Addr: addr.(ChanConnAddr),
-		Pkt:  pkt,
-	}
-	return len(pkt), nil
-}
-
-// Close 原子关闭发送方向并防止重复关闭通道
-func (c *ChanConn) Close() error {
-	ok := c.isClose.CompareAndSwap(0, 1)
-	if !ok {
-		return errChanConnAlreadyClose
-	}
-	close(c.TxChan)
-	return nil
-}
-
-// LocalAddr 返回内存管道本地端点地址
-func (c *ChanConn) LocalAddr() net.Addr {
-	return c.Addr
-}
-
-// SetDeadline 表示内存管道不支持统一截止时间
-func (c *ChanConn) SetDeadline(t time.Time) error {
-	return errInvalidOperation
-}
-
-// SetReadDeadline 表示内存管道不支持读取截止时间
-func (c *ChanConn) SetReadDeadline(t time.Time) error {
-	return errInvalidOperation
-}
-
-// SetWriteDeadline 表示内存管道不支持写入截止时间
-func (c *ChanConn) SetWriteDeadline(t time.Time) error {
-	return errInvalidOperation
-}
-
-// ListenChanConn 在 Halo 内存管道上监听 KCP 会话
-func ListenChanConn(conn *ChanConn) (*Listener, error) {
-	if conn == nil || conn.RxChan == nil || conn.TxChan == nil {
-		return nil, errChanConnAlreadyClose
-	}
-	conn.isClose.Store(0)
-	return serveConn(conn, true)
-}
-
-// DialChanConn 通过 Halo Enet 握手在内存管道上建立 KCP 会话
-// 握手期间调用方不得并发关闭 conn 或 TxChan
-func DialChanConn(conn *ChanConn, addr ChanConnAddr) (*UDPSession, error) {
-	if conn == nil || conn.RxChan == nil || conn.TxChan == nil || conn.isClose.Load() == 1 {
-		return nil, errChanConnAlreadyClose
-	}
-	// 与 DialKCP 一致 发送和等待 EST 共用 10 秒总期限
-	deadline := time.Now().Add(10 * time.Second)
-	retry := 100 * time.Millisecond
-	timer := time.NewTimer(retry)
-	defer timer.Stop()
-	tx := conn.TxChan
-	var rx <-chan ChanConnMsg
-	syn := ChanConnMsg{Addr: addr}
-	var udpPayload []byte
-	for {
-		if tx != nil {
-			// 入队后报文归接收方所有 每次重发都要重新构建
-			syn.Pkt = BuildEnet(ConnEnetSyn, EnetClientConnectKey, 0, 0)
-		}
-		select {
-		case tx <- syn:
-			// 每轮只发送一次 首次发送后即使重发受阻也能接收迟到的 EST
-			tx = nil
-			rx = conn.RxChan
-			continue
-		case <-timer.C:
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				return nil, errTimeout
-			}
-			retry = min(2*retry, time.Second)
-			timer.Reset(min(retry, remaining))
-			tx = conn.TxChan
-			continue
-		case msg, ok := <-rx:
-			if !ok {
-				return nil, errChanConnAlreadyClose
-			}
-			udpPayload = msg.Pkt
-		}
-		break
-	}
-	connType, enetType, sessionId, conv, _, err := ParseEnet(udpPayload)
-	if err != nil || connType != ConnEnetEst || enetType != EnetClientConnectKey {
-		return nil, errors.New("recv packet format error")
-	}
-
-	// 组合字段布局必须与服务端和 UDP 拨号路径一致
-	rawConvData := make([]byte, 8)
-	binary.LittleEndian.PutUint32(rawConvData[0:4], sessionId)
-	binary.LittleEndian.PutUint32(rawConvData[4:8], conv)
-	rawConv := binary.LittleEndian.Uint64(rawConvData)
-
-	return newUDPSession(rawConv, nil, conn, true, addr), nil
 }

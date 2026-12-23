@@ -1436,20 +1436,47 @@ func ListenChanConn(conn *ChanConn) (*Listener, error) {
 }
 
 // DialChanConn 通过 Halo Enet 握手在内存管道上建立 KCP 会话
+// 握手期间调用方不得并发关闭 conn 或 TxChan
 func DialChanConn(conn *ChanConn, addr ChanConnAddr) (*UDPSession, error) {
-	if conn == nil || conn.RxChan == nil || conn.TxChan == nil {
+	if conn == nil || conn.RxChan == nil || conn.TxChan == nil || conn.isClose.Load() == 1 {
 		return nil, errChanConnAlreadyClose
 	}
-	conn.isClose.Store(0)
-	// 管道模式沿用 UDP 模式相同的 Enet SYN 和 EST 交换
-	data := BuildEnet(ConnEnetSyn, EnetClientConnectKey, 0, 0)
-	_, err := conn.WriteTo(data, addr)
-	if err != nil {
-		return nil, err
-	}
-	udpPayload, _, err := conn.ReadPacket()
-	if err != nil {
-		return nil, err
+	// 与 DialKCP 一致 发送和等待 EST 共用 10 秒总期限
+	deadline := time.Now().Add(10 * time.Second)
+	retry := 100 * time.Millisecond
+	timer := time.NewTimer(retry)
+	defer timer.Stop()
+	tx := conn.TxChan
+	var rx <-chan ChanConnMsg
+	syn := ChanConnMsg{Addr: addr}
+	var udpPayload []byte
+	for {
+		if tx != nil {
+			// 入队后报文归接收方所有 每次重发都要重新构建
+			syn.Pkt = BuildEnet(ConnEnetSyn, EnetClientConnectKey, 0, 0)
+		}
+		select {
+		case tx <- syn:
+			// 每轮只发送一次 首次发送后即使重发受阻也能接收迟到的 EST
+			tx = nil
+			rx = conn.RxChan
+			continue
+		case <-timer.C:
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return nil, errTimeout
+			}
+			retry = min(2*retry, time.Second)
+			timer.Reset(min(retry, remaining))
+			tx = conn.TxChan
+			continue
+		case msg, ok := <-rx:
+			if !ok {
+				return nil, errChanConnAlreadyClose
+			}
+			udpPayload = msg.Pkt
+		}
+		break
 	}
 	connType, enetType, sessionId, conv, _, err := ParseEnet(udpPayload)
 	if err != nil || connType != ConnEnetEst || enetType != EnetClientConnectKey {

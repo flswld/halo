@@ -1325,10 +1325,12 @@ func NewConn(raddr string, conn net.PacketConn) (*UDPSession, error) {
 
 var errChanConnAlreadyClose = errors.New("chan conn already close")
 
-// ChanConnAddr 表示 Halo 内存管道端点地址
+// ChanConnAddr 表示 Halo 内存管道的 IPv4 或 IPv6 端点
 type ChanConnAddr struct {
-	Ip   uint32 // IPv4 地址
-	Port uint16 // 端口
+	Ip     uint32   // IPv4 地址
+	Port   uint16   // 端口
+	Ipv6   [16]byte // 按网络字节序保存的 IPv6 地址
+	IsIpv6 bool     // 为 true 时使用 Ipv6 否则使用 Ip
 }
 
 // Network 返回内存管道网络类型
@@ -1336,9 +1338,22 @@ func (a ChanConnAddr) Network() string {
 	return "chan"
 }
 
-// String 返回可读的内存管道端点地址
+// String 返回带端口的内存管道地址 IPv6 地址用方括号包围
 func (a ChanConnAddr) String() string {
-	return strconv.Itoa(int(a.Ip>>24)) + "." + strconv.Itoa(int(a.Ip>>16)) + "." + strconv.Itoa(int(a.Ip>>8)) + "." + strconv.Itoa(int(a.Ip>>0)) + ":" + strconv.Itoa(int(a.Port))
+	var host string
+	if a.IsIpv6 {
+		ip := net.IP(a.Ipv6[:])
+		host = ip.String()
+		if ip.To4() != nil {
+			// 保留 IPv4 映射地址的 IPv6 前缀 避免握手表与 IPv4 端点混用
+			host = "::ffff:" + host
+		}
+	} else {
+		ip := make(net.IP, net.IPv4len)
+		binary.BigEndian.PutUint32(ip, a.Ip)
+		host = ip.String()
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(a.Port)))
 }
 
 // ChanConnMsg 表示 Halo 内存管道中的单个数据报
